@@ -8,5 +8,7 @@ dist/
 build/
 .aws-sam/
 bin/
+__pycache__/
+*.pyc
 .DS_Store
 *.log

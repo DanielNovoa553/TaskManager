@@ -1,0 +1,328 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Task Manager: Cognito con Google, API Gateway HTTP API, gateway Node y servicio
+  Go en Lambda con Lambda Web Adapter, tabla DynamoDB y frontend React en un
+  bucket S3 privado servido por CloudFront con Origin Access Control.
+
+Parameters:
+  GoogleClientId:
+    Type: String
+    MinLength: 1
+    Description: Client ID de la aplicación web OAuth 2.0 creada en Google Cloud.
+  GoogleClientSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 1
+    Description: Client Secret de Google. Se pasa como parametro NoEcho y nunca se versiona.
+  CognitoDomainPrefix:
+    Type: String
+    MinLength: 1
+    MaxLength: 63
+    AllowedPattern: "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    ConstraintDescription: Prefijo unico de hasta 63 caracteres en minuscula, numeros o guiones.
+    Description: Prefijo del dominio de Cognito; debe ser unico en la region.
+
+Resources:
+  # --- Cognito: User Pool, proveedor de Google, App Client publico y dominio ---
+
+  CognitoUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UserPoolTier: ESSENTIALS
+      # El frontend requiere nombre y correo en los atributos del usuario.
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Mutable: true
+          Required: true
+        - Name: name
+          AttributeDataType: String
+          Mutable: true
+          Required: true
+
+  GoogleIdentityProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Properties:
+      UserPoolId: !Ref CognitoUserPool
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        client_id: !Ref GoogleClientId
+        client_secret: !Ref GoogleClientSecret
+        authorize_scopes: "openid email profile"
+      AttributeMapping:
+        email: email
+        name: name
+
+  CognitoUserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref CognitoUserPool
+      Domain: !Ref CognitoDomainPrefix
+      # Version 1 es la Hosted UI clasica; la version 2 exige crear branding para cada App Client.
+      ManagedLoginVersion: 1
+
+  FrontendUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref CognitoUserPool
+      ClientName: !Sub "${AWS::StackName}-frontend"
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+        # GetUser (fetchUserAttributes en Amplify) exige este scope en el access token.
+        - aws.cognito.signin.user.admin
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      SupportedIdentityProviders:
+        # Ref devuelve el nombre del proveedor ("Google") y garantiza el orden de creacion.
+        - !Ref GoogleIdentityProvider
+      CallbackURLs:
+        - !Sub "https://${FrontendDistribution.DomainName}/"
+      LogoutURLs:
+        - !Sub "https://${FrontendDistribution.DomainName}/"
+      PreventUserExistenceErrors: ENABLED
+      WriteAttributes:
+        - email
+        - name
+
+  # --- DynamoDB: tabla de tareas por usuario ---
+
+  TasksTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: id
+          KeyType: RANGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  # --- Servicio Go en Lambda con Lambda Web Adapter y Function URL con IAM ---
+
+  TaskServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      Architectures:
+        - x86_64
+      Timeout: 10
+      MemorySize: 256
+      Environment:
+        Variables:
+          # Lambda Web Adapter toma este puerto cuando AWS_LWA_PORT no esta definido.
+          PORT: "8080"
+          TABLE_NAME: !Ref TasksTable
+          # AWS_REGION lo inyecta Lambda; no se fija en la plantilla.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt TasksTable.Arn
+    Metadata:
+      DockerTag: v1
+      DockerContext: ./service
+      Dockerfile: Dockerfile
+
+  TaskServiceFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt TaskServiceFunction.Arn
+      # Solo el rol del gateway puede invocarla; el frontend nunca conoce esta URL.
+      AuthType: AWS_IAM
+      InvokeMode: BUFFERED
+
+  # --- Gateway Node en Lambda con Lambda Web Adapter y HTTP API ---
+
+  TaskApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: Prod
+      # SAM solo aplica CorsConfiguration cuando el API tiene un DefinitionBody explicito.
+      DefinitionBody:
+        openapi: 3.0.1
+        info:
+          title: Task Manager API
+          version: "1.0.0"
+        paths: {}
+      CorsConfiguration:
+        AllowOrigins:
+          - !Sub "https://${FrontendDistribution.DomainName}"
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - DELETE
+          - OPTIONS
+
+  GatewayFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      Architectures:
+        - x86_64
+      Timeout: 15
+      MemorySize: 512
+      Environment:
+        Variables:
+          PORT: "8080"
+          # LWA quita el prefijo de la etapa (coincide con StageName) antes de entregar a Express.
+          AWS_LWA_REMOVE_BASE_PATH: /Prod
+          TASK_SERVICE_URL: !GetAtt TaskServiceFunctionUrl.FunctionUrl
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPool
+          COGNITO_CLIENT_ID: !Ref FrontendUserPoolClient
+          ALLOWED_ORIGIN: !Sub "https://${FrontendDistribution.DomainName}"
+          TASK_SERVICE_TIMEOUT_MS: "9000"
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunctionUrl
+              Resource: !GetAtt TaskServiceFunction.Arn
+              Condition:
+                StringEquals:
+                  lambda:FunctionUrlAuthType: AWS_IAM
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt TaskServiceFunction.Arn
+              Condition:
+                Bool:
+                  lambda:InvokedViaFunctionUrl: "true"
+      Events:
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref TaskApi
+            Path: /{proxy+}
+            Method: ANY
+            TimeoutInMillis: 15000
+            PayloadFormatVersion: "2.0"
+    Metadata:
+      DockerTag: v1
+      DockerContext: ./gateway
+      Dockerfile: Dockerfile
+
+  # --- Frontend: S3 privado, OAC, politica de bucket y CloudFront ---
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  FrontendOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-frontend-oac"
+        Description: Acceso privado de CloudFront al bucket del frontend
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${FrontendBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                "AWS:SourceArn": !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${FrontendDistribution}"
+
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        Origins:
+          - Id: FrontendBucketOrigin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt FrontendOriginAccessControl.Id
+            S3OriginConfig:
+              # Con OAC no se usa Origin Access Identity clasica; el campo debe quedar vacio.
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: FrontendBucketOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          # Politica administrada CachingOptimized de CloudFront.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          Compress: true
+        CustomErrorResponses:
+          # Las rutas de la SPA se resuelven en el navegador; se devuelve index.html al refrescar.
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+
+Outputs:
+  ApiBaseUrl:
+    Description: URL base HTTPS del API Gateway sin barra final (VITE_API_BASE_URL).
+    Value: !Sub "https://${TaskApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/Prod"
+  FrontendUrl:
+    Description: URL HTTPS de CloudFront con barra final para los redirects de Cognito.
+    Value: !Sub "https://${FrontendDistribution.DomainName}/"
+  FrontendBucketName:
+    Description: Nombre del bucket S3 privado del frontend.
+    Value: !Ref FrontendBucket
+  FrontendDistributionId:
+    Description: ID de la distribucion CloudFront para invalidar la cache.
+    Value: !Ref FrontendDistribution
+  CognitoUserPoolId:
+    Description: ID del User Pool (VITE_COGNITO_USER_POOL_ID).
+    Value: !Ref CognitoUserPool
+  CognitoUserPoolClientId:
+    Description: ID publico del App Client del frontend (VITE_COGNITO_USER_POOL_CLIENT_ID).
+    Value: !Ref FrontendUserPoolClient
+  CognitoDomain:
+    Description: Dominio de Cognito sin protocolo ni ruta (VITE_COGNITO_DOMAIN).
+    Value: !Sub "${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com"
+  GoogleRedirectUri:
+    Description: URI de redireccion que debe estar autorizada en el cliente OAuth de Google.
+    Value: !Sub "https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/oauth2/idpresponse"
+  TaskServiceFunctionUrl:
+    Description: Function URL interna del servicio Go con IAM; no se publica en el frontend.
+    Value: !GetAtt TaskServiceFunctionUrl.FunctionUrl

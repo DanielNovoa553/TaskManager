@@ -52,8 +52,8 @@ flowchart LR
 
 ### 2.2 Fuera de alcance / supuestos
 
-- El front (React, S3, CloudFront) y su login con Google no se diseñan aquí; solo se asume que envía `Authorization: Bearer <ID token>` y que su origen se configura en `AllowedOrigin`.
-- Se asume que el **User Pool de Cognito y el proveedor Google ya existen o se aprovisionan fuera de este stack** (o en otro stack). Este stack recibe `CognitoUserPoolId` y `CognitoClientId` como parámetros. El secreto de Google no se maneja aquí.
+- El front (React) no se implementa aquí; su build se publica en el bucket S3 privado y la distribución CloudFront que sí crea este stack, y se asume que envía `Authorization: Bearer <ID token>`. El origen del front (`https://<dominio CloudFront>`) se usa para CORS y para los callbacks del App Client.
+- El **User Pool de Cognito, el dominio, el proveedor Google y el App Client público del front se crean en este mismo stack**. El secreto OAuth de Google entra como parámetro `NoEcho` (`GoogleClientSecret`) y nunca se versiona; las salidas del stack (`ApiBaseUrl`, `CognitoDomain`, `FrontendUrl`, `CognitoUserPoolId`, `CognitoUserPoolClientId`, etc.) configuran el front.
 - Una sola región de AWS y un solo entorno desplegado (`Prod`). El nombre del stack, la región y los parámetros se definen en el despliegue; nada de eso queda escrito en el código.
 - Sin dominio personalizado ni WAF en esta iteración (se pueden añadir después sin cambiar la arquitectura).
 - Los errores generados por la plataforma (por ejemplo `429` de throttling de API Gateway, `413` por tamaño) quedan fuera del formato de error de la aplicación; el contrato cubre las respuestas de la aplicación y los `401` del gateway.
@@ -68,13 +68,14 @@ flowchart LR
 - **Por qué:** LWA permite conservar Express y `net/http` sin adaptadores específicos de Lambda; la imagen de contenedor evita depender de ARNs de capas por región y mantiene paridad entre local y AWS. La imagen pública de LWA es multi-arquitectura y permite bases que no son de AWS porque incluye el Runtime Interface Client.
 - **Trade-offs:** `sam build`/`sam deploy` requieren Docker para construir imágenes y SAM crea repositorios ECR; el arranque en frío de imagen es algo mayor que un zip, aceptable para esta app. `x86_64` simplifica el build en el equipo Windows actual; `arm64` queda como optimización futura de costo.
 - **Detalle LWA:** `PORT=8080` en el entorno; LWA usa `PORT` como fallback de `AWS_LWA_PORT`. El readiness check por defecto (`GET /`, estados 100–499) acepta el `404` JSON de la app, así que **no se agrega un endpoint `/health`** fuera del contrato. Las apps deben escuchar en `0.0.0.0`, no en `127.0.0.1`.
+- **Stage en el path:** API Gateway HTTP API entrega el path con el prefijo de la etapa (`/Prod/tasks`); Express enruta `/tasks` sin ese prefijo. Por eso `GatewayFunction` define `AWS_LWA_REMOVE_BASE_PATH: /Prod` (coincide con `StageName`), y LWA quita el prefijo antes de reenviar a Express.
 
 ### ADR-02 — API Gateway HTTP API con proxy total al gateway
 
-- **Decisión:** `AWS::Serverless::HttpApi` (payload v2) con etapa `Prod`, CORS configurado con `AllowedOrigin` (métodos `GET, POST, PATCH, DELETE, OPTIONS`; headers `Authorization, Content-Type`) y una única ruta `ANY /{proxy+}` integrada al gateway Lambda. Express enruta según el OAS y devuelve `404 NOT_FOUND` en formato OAS para rutas desconocidas.
+- **Decisión:** `AWS::Serverless::HttpApi` (payload v2) con etapa `Prod`, `DefinitionBody` OpenAPI explícito (SAM solo aplica `CorsConfiguration` si existe `DefinitionBody`) con CORS para el origen exacto del front (`https://<dominio CloudFront>`, métodos `GET, POST, PATCH, DELETE, OPTIONS`; headers `Authorization, Content-Type`) y una única ruta `ANY /{proxy+}` integrada al gateway Lambda. Express enruta según el OAS y devuelve `404 NOT_FOUND` en formato OAS para rutas desconocidas.
 - **Por qué:** HTTP API es más barata y de menor latencia que REST API para este caso; el payload v2 es el que mejor soportan LWA y Function URLs. No se usa authorizer JWT en API Gateway porque el requerimiento pide que el gateway valide el ID token y normalice el `401` al formato del OAS; además el gateway necesita el `sub` para `X-User-Id`.
 - **Trade-offs:** las peticiones sin token válido también invocan al gateway Lambda (costo mínimo, se mitiga con throttling de la etapa y logs). API Gateway puede responder `429`/errores de plataforma fuera del formato de la app. REST API tendría WAF/request validation nativos, innecesarios por ahora.
-- **CORS:** la configuración del HTTP API responde los preflight `OPTIONS`; Express también aplica CORS con `ALLOWED_ORIGIN` y responde `OPTIONS` sin exigir token (útil en local y para respuestas reales). No se usa `*` en producción.
+- **CORS:** la configuración del HTTP API responde los preflight `OPTIONS` y agrega los headers CORS a las respuestas reales (API Gateway ignora los headers CORS que devuelve la integración). Express mantiene su middleware CORS con `ALLOWED_ORIGIN` para uso local y para responder `OPTIONS` sin exigir token. No se usa `*` en producción.
 
 ### ADR-03 — Validación del ID token en el gateway
 
@@ -102,7 +103,7 @@ flowchart LR
 
 ### ADR-05 — DynamoDB: una tabla, claves del OAS y cursor determinista
 
-- **Decisión:** tabla `TaskManagerTasks` (nombre lógico `TasksTable`), `BillingMode: PAY_PER_REQUEST`, claves:
+- **Decisión:** tabla DynamoDB con nombre físico generado por CloudFormation (nombre lógico `TasksTable`; en local `scripts-db` y `.env.example` usan un nombre configurable, por ejemplo `TaskManagerTasks`), `BillingMode: PAY_PER_REQUEST`, claves:
   - `userId` (S) — partition key = claim `sub`.
   - `id` (S) — sort key = UUIDv7 en minúsculas generado por el servicio Go.
   - Atributos: `title` (S), `description` (S), `completed` (BOOL), `createdAt` (S, ISO 8601 UTC).
@@ -287,14 +288,22 @@ sequenceDiagram
 
 | Recurso lógico | Tipo | Propiedades clave |
 |---|---|---|
+| `CognitoUserPool` | `AWS::Cognito::UserPool` | Tier `ESSENTIALS`; atributos `email` y `name` obligatorios; sin usuarios locales (solo Google). |
+| `GoogleIdentityProvider` | `AWS::Cognito::UserPoolIdentityProvider` | `ProviderName: Google`, `ProviderType: Google`; `client_id`/`client_secret` desde parámetros; scopes `openid email profile`; mapeo `email` y `name`. |
+| `CognitoUserPoolDomain` | `AWS::Cognito::UserPoolDomain` | Dominio prefijo `!Ref CognitoDomainPrefix`; `ManagedLoginVersion: 1` (Hosted UI clásica, sin branding programático). |
+| `FrontendUserPoolClient` | `AWS::Cognito::UserPoolClient` | Sin secreto; flujo `code` + PKCE; scopes `openid email profile aws.cognito.signin.user.admin` (el último habilita `GetUser`, usado por `fetchUserAttributes` de Amplify); proveedor `Google`; callbacks/logout `https://<dominio CloudFront>/`; `PreventUserExistenceErrors: ENABLED`; `WriteAttributes: email, name`. |
 | `TasksTable` | `AWS::DynamoDB::Table` | `BillingMode: PAY_PER_REQUEST`; PK `userId` (S), SK `id` (S); PITR activo; `DeletionPolicy: Retain`, `UpdateReplacePolicy: Retain`. |
-| `TaskApi` | `AWS::Serverless::HttpApi` | Etapa `Prod`; CORS con `AllowedOrigins: [!Ref AllowedOrigin]`, headers `Authorization, Content-Type`, métodos `GET, POST, PATCH, DELETE, OPTIONS`. |
+| `TaskApi` | `AWS::Serverless::HttpApi` | Etapa `Prod`; `DefinitionBody` OpenAPI 3.0.1 con `CorsConfiguration` para el dominio CloudFront; ruta `ANY /{proxy+}` hacia el gateway. |
 | `GatewayFunction` | `AWS::Serverless::Function` | `PackageType: Image`; contexto `./gateway`; `Timeout: 15`, `MemorySize: 512`; evento `HttpApi` `ANY /{proxy+}` → `TaskApi`; variables de entorno de la tabla 7.2; política inline sobre la función Go (ver 7.3). |
 | `TaskServiceFunction` | `AWS::Serverless::Function` | `PackageType: Image`; contexto `./service`; `Timeout: 10`, `MemorySize: 256`; variable `TABLE_NAME: !Ref TasksTable`; política inline DynamoDB (ver 7.3). Sin evento HTTP. |
 | `TaskServiceFunctionUrl` | `AWS::Lambda::Url` | `TargetFunctionArn: !GetAtt TaskServiceFunction.Arn`; `AuthType: AWS_IAM`; `InvokeMode: BUFFERED`; sin CORS. |
-| Salidas | `Outputs` | `ApiBaseUrl` (URL de `TaskApi` para el front) y `TaskServiceFunctionUrl` (URL de la Function URL, para diagnóstico). |
+| `FrontendBucket` | `AWS::S3::Bucket` | Acceso público bloqueado; cifrado SSE-S3 (`AES256`); `BucketOwnerEnforced`. |
+| `FrontendOriginAccessControl` | `AWS::CloudFront::OriginAccessControl` | OAC tipo `s3`, `SigningBehavior: always`, `SigningProtocol: sigv4`. |
+| `FrontendBucketPolicy` | `AWS::S3::BucketPolicy` | Permite `s3:GetObject` a `cloudfront.amazonaws.com` sobre el bucket, condicionado al ARN de la distribución. |
+| `FrontendDistribution` | `AWS::CloudFront::Distribution` | Origen S3 con OAC; `DefaultRootObject: index.html`; HTTPS redirect; política `CachingOptimized`; errores 403/404 → `/index.html` con `200`. |
+| Salidas | `Outputs` | `ApiBaseUrl`, `FrontendUrl`, `FrontendBucketName`, `FrontendDistributionId`, `CognitoUserPoolId`, `CognitoUserPoolClientId`, `CognitoDomain`, `GoogleRedirectUri` y `TaskServiceFunctionUrl`. |
 
-- **Parámetros del stack:** `CognitoUserPoolId`, `CognitoClientId`, `AllowedOrigin` (origen del CloudFront del front; en local se usa `http://localhost:5173` en `.env`, no en el stack). Ninguno es secreto; no hay secretos en el template ni en parámetros.
+- **Parámetros del stack:** `GoogleClientId` (público), `GoogleClientSecret` (`NoEcho: true`, único secreto; se captura al desplegar y no se guarda en el repositorio ni en `samconfig.toml`) y `CognitoDomainPrefix` (prefijo único en la región). Ya no se reciben como parámetros el User Pool, el App Client ni `AllowedOrigin`: los crea este stack.
 - **Arquitectura de las funciones:** `x86_64`; ambas imágenes se construyen para `linux/amd64`.
 - **Reloj/valores:** los ARNs se resuelven con `!GetAtt`/`!Ref`; nada de nombres de cuenta, región ni buckets escritos a mano.
 
@@ -305,11 +314,13 @@ sequenceDiagram
 | Variable | Origen / valor | Uso |
 |---|---|---|
 | `PORT` | `8080` | Puerto de escucha de Express y de LWA. |
+| `AWS_LWA_REMOVE_BASE_PATH` | `/Prod` (coincide con `StageName`) | LWA quita el prefijo de la etapa de API Gateway antes de entregar la petición a Express. |
 | `TASK_SERVICE_URL` | `!GetAtt TaskServiceFunctionUrl.FunctionUrl` en AWS; `http://localhost:8081` en local | Base del servicio Go; decide si se firma. |
-| `COGNITO_USER_POOL_ID` | `!Ref CognitoUserPoolId` | Verificación del ID token (JWKS/issuer); la región se deriva del prefijo del User Pool ID. |
-| `COGNITO_CLIENT_ID` | `!Ref CognitoClientId` | Validación de `aud` del ID token. |
-| `ALLOWED_ORIGIN` | `!Ref AllowedOrigin` | Origen permitido para CORS. |
+| `COGNITO_USER_POOL_ID` | `!Ref CognitoUserPool` | Verificación del ID token (JWKS/issuer); la región se deriva del prefijo del User Pool ID. |
+| `COGNITO_CLIENT_ID` | `!Ref FrontendUserPoolClient` | Validación de `aud` del ID token. |
+| `ALLOWED_ORIGIN` | `!Sub "https://${FrontendDistribution.DomainName}"` | Origen exacto del front en CloudFront para CORS. |
 | `TASK_SERVICE_TIMEOUT_MS` | `"9000"` en el template; `9000` en `.env.example` | Timeout del cliente HTTP hacia Go, menor que el `Timeout` del gateway (valor de entorno, no constante en código). |
+| `AWS_REGION` | Inyectada por Lambda (no se define en el template) | Región con la que se firma SigV4 la Function URL. |
 
 **Servicio Go (`TaskServiceFunction`):**
 
@@ -322,7 +333,7 @@ sequenceDiagram
 - `AWS_LWA_PORT` no es necesario si coincide con `PORT` (LWA usa `PORT` como fallback). Si en el futuro se separan, se configura `AWS_LWA_PORT` y se documenta en `.env.example` y `README.md`.
 - Cualquier variable nueva que se agregue durante la implementación debe ir en el `.env.example` correspondiente con comentarios y reflejarse en `README.md`.
 
-### 7.3 Extracto del contrato SAM (para la implementación)
+### 7.3 Extracto del contrato SAM
 
 ```yaml
 TaskServiceFunctionUrl:
@@ -366,9 +377,9 @@ TaskServiceFunctionUrl:
 # GatewayFunction.Properties.Environment.Variables (extracto)
 PORT: "8080"
 TASK_SERVICE_URL: !GetAtt TaskServiceFunctionUrl.FunctionUrl
-COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
-COGNITO_CLIENT_ID: !Ref CognitoClientId
-ALLOWED_ORIGIN: !Ref AllowedOrigin
+COGNITO_USER_POOL_ID: !Ref CognitoUserPool
+COGNITO_CLIENT_ID: !Ref FrontendUserPoolClient
+ALLOWED_ORIGIN: !Sub "https://${FrontendDistribution.DomainName}"
 TASK_SERVICE_TIMEOUT_MS: "9000"
 ```
 
@@ -386,11 +397,11 @@ TASK_SERVICE_TIMEOUT_MS: "9000"
 
 ### 7.5 Flujo de build y despliegue
 
-1. `sam validate --lint` en `sources/back`.
+1. `sam validate --lint` en `sources/back` (requiere `cfn-lint`).
 2. `sam build` (requiere Docker; construye ambas imágenes `linux/amd64`).
-3. `sam deploy --guided` la primera vez (o con `samconfig.toml` local, sin secretos versionados), pasando `CognitoUserPoolId`, `CognitoClientId` y `AllowedOrigin`. SAM crea los repositorios ECR de las imágenes.
-4. La salida `ApiBaseUrl` se usa para configurar el adapter del front (fuera de este alcance).
-5. En implementación se documentarán los comandos exactos en `README.md`/`sources/back/README.md`.
+3. `sam deploy --stack-name <stack> --region <region> --resolve-s3 --resolve-image-repos --capabilities CAPABILITY_IAM --parameter-overrides GoogleClientId=... GoogleClientSecret=... CognitoDomainPrefix=...` sin `--guided` ni `--save-params`. `--resolve-image-repos` crea los repositorios ECR y sube las imágenes; el secreto se captura por consola, entra como parámetro `NoEcho` y nunca se guarda en `samconfig.toml`.
+4. Las salidas del stack se leen con `aws cloudformation describe-stacks`; `ApiBaseUrl`, `CognitoUserPoolId`, `CognitoUserPoolClientId`, `CognitoDomain` y `FrontendUrl` se escriben como valores públicos en `sources/front/.env.production.local` (ignorado por Git). `GoogleRedirectUri` debe coincidir con el URI autorizado en Google Cloud.
+5. En `sources/front`: `npm ci && npm run build`; subir `dist/` con `aws s3 sync ... --delete` al bucket `FrontendBucketName` e invalidar CloudFront (`FrontendDistributionId`). Los comandos exactos y la verificación están en `README.md`.
 
 ---
 
@@ -437,7 +448,7 @@ AWS_REGION=us-east-1
 - **Mínimo privilegio:** el rol del gateway solo puede invocar la Function URL de Go (ambas acciones con condiciones) y escribir logs; el rol del servicio solo puede hacer `Query`, `PutItem`, `UpdateItem`, `DeleteItem` sobre `TasksTable` y escribir logs. Sin `*` en recursos.
 - **Identidad no confiable del cliente:** `X-User-Id` entrante se elimina siempre; solo el valor derivado del `sub` verificado llega a Go. `Authorization` no se reenvía.
 - **Superficie pública única:** API Gateway; la Function URL de Go exige IAM y SigV4. La URL no se publica en el front.
-- **Secretos:** ninguno en template, código, `.env.example` ni repositorio. Credenciales de Lambda por rol de ejecución; en local, las del perfil de AWS solo si se firma contra AWS. El secreto OAuth de Google pertenece a la configuración de Cognito, fuera de este stack.
+- **Secretos:** ninguno en template, código, `.env.example`, `samconfig.toml` ni repositorio. El secreto OAuth de Google entra como parámetro `NoEcho` (`GoogleClientSecret`) al crear el proveedor de Google en Cognito y se limpia tras el despliegue. Credenciales de Lambda por rol de ejecución; en local, las del perfil de AWS solo si se firma contra AWS. Las variables `VITE_*` son públicas y nunca contienen secretos.
 - **Validación estricta:** el servicio Go rechaza JSON inválido, campos desconocidos y tipos/valores fuera de rango; límites de longitud en runas; UUIDv7 validado en path y cursor.
 - **Aislamiento de datos:** todas las operaciones usan `userId` como partition key y el `id` como sort key; no existe forma de consultar o modificar tareas de otro usuario. Un `id` ajeno responde `404`, no `403`, para no filtrar existencia.
 - **Logs sin datos sensibles:** no registrar tokens, cuerpos ni secretos; incluir `requestId` para correlación gateway→servicio (`X-Request-Id`).
@@ -509,13 +520,10 @@ sources/back/
 
 ---
 
-## 12. Riesgos, supuestos a confirmar y siguientes pasos
+## 12. Riesgos, supuestos y estado
 
-1. **Cognito fuera del stack (confirmar):** se asume User Pool/App Client existentes y pasados como parámetros. Si el stack SAM debe crear también Cognito y el proveedor Google, se necesitaría un diseño adicional para el secreto OAuth (nunca en código; parameter store/secrets manager o configuración manual) y para el front.
+1. **Cognito dentro del stack (resuelto):** la plantilla crea User Pool, proveedor Google, dominio con Hosted UI clásica (`ManagedLoginVersion: 1`) y App Client público. El secreto OAuth entra como parámetro `NoEcho`; si se requiere Managed Login v2 (branding editor), habría que crear un `AWS::Cognito::ManagedLoginBranding` para el App Client y cambiar `ManagedLoginVersion` a `2`.
 2. **ID token vs access token:** el OAS y el gateway requieren ID tokens de Cognito; los access tokens se rechazan.
 3. **Contrato de error de plataforma:** API Gateway puede devolver errores propios (`429`, `413`, etc.) fuera del formato OAS; si el front requiere uniformidad total, se puede configurar gateway responses o WAF/throttling más adelante.
-4. **Stage y CORS:** se asume un único origen de front (`AllowedOrigin`) y etapa `Prod`; múltiples orígenes (por ejemplo varios entornos) requerirían lista configurable.
-5. **Próximos pasos (fase de implementación):**
-   - Crear `sources/back/template.yaml` según la sección 7.
-   - Implementar gateway Node/Express + LWA y servicio Go + LWA con sus `.env.example`, pruebas y documentación (JSDoc/GoDoc).
-   - Actualizar `README.md` con variables, comandos locales, `sam build`/`sam deploy` y salidas del stack.
+4. **Stage y CORS:** se asume un único origen de front (`https://<dominio CloudFront>`) y etapa `Prod`; múltiples orígenes (por ejemplo varios entornos) requerirían lista configurable.
+5. **Estado de la implementación:** la plantilla, el gateway, el servicio, el frontend y la documentación de despliegue ya están implementados. Mejoras futuras opcionales: Managed Login v2 con branding, WAF/throttling, alarmas de CloudWatch y CI/CD.

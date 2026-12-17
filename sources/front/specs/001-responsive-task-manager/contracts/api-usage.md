@@ -21,13 +21,17 @@ decisión y su riesgo están documentados en [research.md](../research.md).
 
 ## Operaciones consumidas
 
-| Acción de interfaz | Operación del contrato | Resultado esperado |
+El front envía operaciones GraphQL con `POST /graphql`; los resolvers del
+gateway traducen las operaciones al contrato REST privado del servicio Go.
+OpenAPI documenta ambos contratos HTTP.
+
+| Acción de interfaz | Operación GraphQL | Resultado esperado |
 |---|---|---|
-| Cargar primera página o reintentar | `GET /tasks?limit=20` | `TaskList`; items en orden descendente y `nextCursor` opaco o `null`. |
-| Cargar más | `GET /tasks?limit=20&cursor={nextCursor}` | Se agregan los nuevos items sin duplicar los ya mostrados. |
-| Crear | `POST /tasks` con `title` y, si aplica, `description` | `201 Task`, con id y fecha generados por el servicio. |
-| Completar o descompletar | `PATCH /tasks/{id}` con `completed` | `200 Task`; aplicar el nuevo estado solo tras éxito. |
-| Eliminar | `DELETE /tasks/{id}` | `204` sin cuerpo; retirar la tarea tras éxito. |
+| Cargar primera página o reintentar | `tasks(limit, cursor)` | `TaskPage`; items en orden descendente y `nextCursor` opaco o `null`. |
+| Cargar más | `tasks(limit: 20, cursor: nextCursor)` | Se agregan los nuevos items sin duplicar los ya mostrados. |
+| Crear | `createTask(input: {title, description})` | `Task`, con id y fecha generados por el servicio. |
+| Completar o descompletar | `updateTask(id, completed)` | `Task`; aplicar el nuevo estado solo tras éxito. |
+| Eliminar | `deleteTask(id)` | `true`; retirar la tarea tras éxito. |
 
 La interfaz respeta los límites `title` 1–120 caracteres y `description`
 hasta 1000 caracteres. No crea valores para `id`, `createdAt` o `completed`
@@ -35,12 +39,13 @@ al enviar una tarea nueva.
 
 ## Errores
 
-Las respuestas de error usan `{ "code": string, "message": string }`. El
-Adapter reconoce `VALIDATION_ERROR`, `UNAUTHORIZED`, `NOT_FOUND` e
-`INTERNAL_ERROR`; los componentes presentan mensajes en español y no exponen
-detalles internos. Una respuesta `401` invalida la sesión actual y solicita
-autenticarse de nuevo. Errores de red se presentan como error recuperable,
-sin convertir una carga fallida en lista vacía.
+Los errores de ejecución GraphQL usan `errors[].extensions.code`; el Adapter
+reconoce `VALIDATION_ERROR`, `UNAUTHORIZED`, `NOT_FOUND`,
+`GRAPHQL_VALIDATION_ERROR` e `INTERNAL_ERROR`. Los componentes presentan
+mensajes en español y no exponen detalles internos. Una respuesta HTTP `401`
+invalida la sesión actual y solicita autenticarse de nuevo. Errores de red se
+presentan como error recuperable, sin convertir una carga fallida en lista
+vacía.
 
 ## Paginación y concurrencia
 

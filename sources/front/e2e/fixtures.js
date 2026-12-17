@@ -48,7 +48,7 @@ async function fulfillJson(route, status, body) {
 }
 
 /**
- * Simula las operaciones REST de tareas y permite inyectar errores de páginas.
+ * Simula las operaciones GraphQL de tareas y permite inyectar errores de páginas.
  * @param {import('@playwright/test').Route} route Petición del Adapter.
  * @param {object} state Estado aislado de esta prueba.
  * @returns {Promise<void>} Responde según el método y la ruta.
@@ -57,36 +57,50 @@ async function fulfillJson(route, status, body) {
 async function routeTaskApi(route, state) {
   const request = route.request();
   const url = new URL(request.url());
-  if (url.pathname !== '/api/tasks' && !url.pathname.startsWith('/api/tasks/')) {
+  if (url.pathname !== '/api/graphql') {
     await route.fallback();
     return;
   }
 
-  if (request.method() === 'GET' && url.pathname === '/api/tasks') {
-    const cursor = url.searchParams.get('cursor');
+  if (request.method() !== 'POST') {
+    await fulfillJson(route, 405, { code: 'VALIDATION_ERROR', message: 'Método no permitido.' });
+    return;
+  }
+
+  const { operationName, variables = {} } = request.postDataJSON();
+  if (operationName === 'ListTasks') {
+    const cursor = variables.cursor || null;
     state.listRequests.push(cursor);
     if (state.failNextCursor !== null && state.failNextCursor === cursor) {
       state.failNextCursor = null;
-      await fulfillJson(route, 500, {
-        code: 'INTERNAL_ERROR',
-        message: 'Ocurrió un error interno inesperado.',
+      await fulfillJson(route, 200, {
+        data: { tasks: null },
+        errors: [{
+          message: 'Ocurrió un error interno inesperado.',
+          path: ['tasks'],
+          extensions: { code: 'INTERNAL_ERROR' },
+        }],
       });
       return;
     }
 
-    const limit = Number(url.searchParams.get('limit') || 20);
+    const limit = variables.limit || 20;
     const start = cursor === null ? 0 : Number(cursor.replace('cursor-', ''));
     const items = state.tasks.slice(start, start + limit);
     const nextStart = start + limit;
     await fulfillJson(route, 200, {
-      items,
-      nextCursor: nextStart < state.tasks.length ? `cursor-${nextStart}` : null,
+      data: {
+        tasks: {
+          items,
+          nextCursor: nextStart < state.tasks.length ? `cursor-${nextStart}` : null,
+        },
+      },
     });
     return;
   }
 
-  if (request.method() === 'POST' && url.pathname === '/api/tasks') {
-    const input = request.postDataJSON();
+  if (operationName === 'CreateTask') {
+    const input = variables.input;
     const task = createE2ETask(state.nextId, {
       title: input.title,
       description: input.description || '',
@@ -94,29 +108,41 @@ async function routeTaskApi(route, state) {
     });
     state.nextId += 1;
     state.tasks.unshift(task);
-    await fulfillJson(route, 201, task);
+    await fulfillJson(route, 200, { data: { createTask: task } });
     return;
   }
 
-  const id = decodeURIComponent(url.pathname.split('/').pop());
+  const id = variables.id;
   const index = state.tasks.findIndex((task) => task.id === id);
   if (index < 0) {
-    await fulfillJson(route, 404, { code: 'NOT_FOUND', message: 'La tarea solicitada no existe.' });
+    await fulfillJson(route, 200, {
+      data: null,
+      errors: [{
+        message: 'La tarea solicitada no existe.',
+        path: [operationName === 'UpdateTask' ? 'updateTask' : 'deleteTask'],
+        extensions: { code: 'NOT_FOUND' },
+      }],
+    });
     return;
   }
 
-  if (request.method() === 'PATCH') {
-    const changes = request.postDataJSON();
-    state.tasks[index] = { ...state.tasks[index], ...changes };
-    await fulfillJson(route, 200, state.tasks[index]);
+  if (operationName === 'UpdateTask') {
+    state.tasks[index] = { ...state.tasks[index], completed: variables.completed };
+    await fulfillJson(route, 200, { data: { updateTask: state.tasks[index] } });
     return;
   }
-  if (request.method() === 'DELETE') {
+  if (operationName === 'DeleteTask') {
     state.tasks.splice(index, 1);
-    await route.fulfill({ status: 204 });
+    await fulfillJson(route, 200, { data: { deleteTask: true } });
     return;
   }
-  await fulfillJson(route, 405, { code: 'VALIDATION_ERROR', message: 'Método no permitido.' });
+  await fulfillJson(route, 200, {
+    data: null,
+    errors: [{
+      message: 'Operación GraphQL desconocida.',
+      extensions: { code: 'GRAPHQL_VALIDATION_ERROR' },
+    }],
+  });
 }
 
 /**
@@ -144,7 +170,7 @@ async function taskApiFixture({ page }, use) {
     await routeTaskApi(route, state);
   }
 
-  await page.route('**/api/tasks**', handleTaskRoute);
+  await page.route('**/api/graphql', handleTaskRoute);
   await use(state);
 }
 

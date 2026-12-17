@@ -23,27 +23,33 @@ const adapterOptions = {
 };
 
 describe('taskAdapter', () => {
-  it('envía el ID token y conserva el cursor opaco de la API', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(200, createTaskPage([1], null)));
+  it('envía el ID token por GraphQL y conserva el cursor opaco', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse(200, { data: { tasks: createTaskPage([1], null) } }));
     const adapter = createTaskAdapter({ ...adapterOptions, getIdToken: vi.fn(async () => 'id-token-test'), fetchImpl });
 
     await expect(adapter.listTasks({ cursor: 'opaque +/token' })).resolves.toEqual(createTaskPage([1]));
 
     const [url, options] = fetchImpl.mock.calls[0];
-    expect(new URL(url).searchParams.get('cursor')).toBe('opaque +/token');
+    expect(new URL(url).pathname).toBe('/api/graphql');
     expect(options.headers.Authorization).toBe('Bearer id-token-test');
-    expect(options.method).toBe('GET');
+    expect(options.method).toBe('POST');
+    expect(JSON.parse(options.body)).toMatchObject({
+      operationName: 'ListTasks',
+      variables: { limit: 20, cursor: 'opaque +/token' },
+    });
   });
 
   it('no envía campos generados al crear una tarea', async () => {
     const created = createTask(4);
-    const fetchImpl = vi.fn(async () => jsonResponse(201, created));
+    const fetchImpl = vi.fn(async () => jsonResponse(200, { data: { createTask: created } }));
     const adapter = createTaskAdapter({ ...adapterOptions, fetchImpl });
 
     await expect(adapter.createTask({ title: 'Comprar pan', description: 'Integral' })).resolves.toEqual(created);
 
     const [, options] = fetchImpl.mock.calls[0];
-    expect(JSON.parse(options.body)).toEqual({ title: 'Comprar pan', description: 'Integral' });
+    const request = JSON.parse(options.body);
+    expect(request.operationName).toBe('CreateTask');
+    expect(request.variables.input).toEqual({ title: 'Comprar pan', description: 'Integral' });
     expect(options.headers.Authorization).toBe('Bearer id-token-test');
   });
 
@@ -57,8 +63,8 @@ describe('taskAdapter', () => {
     await expect(adapter.listTasks()).rejects.toBeInstanceOf(UnauthorizedError);
   });
 
-  it('acepta la respuesta 204 de eliminación sin exigir un cuerpo', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(204, null));
+  it('confirma una eliminación mediante el resultado booleano de GraphQL', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse(200, { data: { deleteTask: true } }));
     const adapter = createTaskAdapter({ ...adapterOptions, fetchImpl });
 
     await expect(adapter.deleteTask(createTask(1).id)).resolves.toBeUndefined();
@@ -81,5 +87,23 @@ describe('taskAdapter', () => {
       ...adapterOptions,
       fetchImpl: networkFailure,
     }).listTasks()).rejects.toBeInstanceOf(NetworkError);
+  });
+
+  it('mapea errores GraphQL aunque el transporte HTTP responda con éxito', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse(200, {
+      data: { updateTask: null },
+      errors: [{
+        message: 'La tarea solicitada no existe.',
+        path: ['updateTask'],
+        extensions: { code: 'NOT_FOUND' },
+      }],
+    }));
+    const adapter = createTaskAdapter({ ...adapterOptions, fetchImpl });
+
+    await expect(adapter.updateTask(createTask(1).id, { completed: true })).rejects.toMatchObject({
+      name: 'HttpError',
+      status: 404,
+      code: 'NOT_FOUND',
+    });
   });
 });

@@ -2,6 +2,7 @@
 
 const taskFields = new Set(['id', 'title', 'description', 'completed', 'createdAt']);
 const taskIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const taskSelection = 'id title description completed createdAt';
 
 /**
  * Error HTTP público producido por el gateway.
@@ -165,9 +166,41 @@ function createHttpError(status, payload) {
 }
 
 /**
- * Crea un Adapter HTTP para el contrato de tareas del gateway.
+ * Convierte el formato de error GraphQL en un error seguro para la interfaz.
+ * @param {unknown} value Error de la respuesta GraphQL.
+ * @returns {HttpError} Error clasificado por código.
+ * @throws {InvalidResponseError} Si el error GraphQL está mal formado.
+ */
+function createGraphqlError(value) {
+  if (!isRecord(value) || typeof value.message !== 'string') throw new InvalidResponseError();
+  const extensions = isRecord(value.extensions) ? value.extensions : {};
+  const code = typeof extensions.code === 'string'
+    ? extensions.code
+    : (value.path === undefined ? 'GRAPHQL_VALIDATION_ERROR' : 'INTERNAL_ERROR');
+  if (code === 'UNAUTHORIZED') return new UnauthorizedError();
+  const statusByCode = {
+    VALIDATION_ERROR: 400,
+    GRAPHQL_VALIDATION_ERROR: 400,
+    NOT_FOUND: 404,
+    INTERNAL_ERROR: 500,
+  };
+  const publicMessages = {
+    VALIDATION_ERROR: value.message,
+    GRAPHQL_VALIDATION_ERROR: 'La consulta de tareas no es válida.',
+    NOT_FOUND: 'La tarea ya no existe o no está disponible.',
+    INTERNAL_ERROR: 'No pudimos completar la solicitud. Inténtalo de nuevo.',
+  };
+  return new HttpError(
+    statusByCode[code] || 500,
+    code,
+    publicMessages[code] || 'No pudimos completar la solicitud. Inténtalo de nuevo.',
+  );
+}
+
+/**
+ * Crea un Adapter GraphQL para las operaciones de tareas del gateway.
  * @param {{apiBaseUrl: string, getIdToken: () => Promise<string>, fetchImpl?: typeof fetch}} options URL base, proveedor de token y transporte inyectable.
- * @returns {{listTasks: Function, createTask: Function, updateTask: Function, deleteTask: Function}} Operaciones HTTP protegidas.
+ * @returns {{listTasks: Function, createTask: Function, updateTask: Function, deleteTask: Function}} Operaciones GraphQL protegidas.
  * @throws {TypeError} Si faltan dependencias válidas para crear el Adapter.
  */
 export function createTaskAdapter({ apiBaseUrl, getIdToken, fetchImpl = globalThis.fetch }) {
@@ -188,38 +221,43 @@ export function createTaskAdapter({ apiBaseUrl, getIdToken, fetchImpl = globalTh
   const normalizedBaseUrl = `${baseUrl.origin}${baseUrl.pathname.replace(/\/+$/, '')}`;
 
   /**
-   * Envía una operación protegida y comprueba su respuesta.
-   * @param {string} path Ruta relativa al gateway.
-   * @param {{method?: string, body?: object, expectJson?: boolean}} [options] Método y cuerpo opcionales.
-   * @returns {Promise<unknown>} Cuerpo JSON validado estructuralmente o undefined para 204.
+   * Envía una operación GraphQL protegida y comprueba su respuesta.
+   * @param {string} operationName Nombre estable de la operación.
+   * @param {string} query Documento GraphQL.
+   * @param {object} variables Variables GraphQL.
+   * @returns {Promise<Record<string, unknown>>} Datos GraphQL validados estructuralmente.
    * @throws {UnauthorizedError|HttpError|NetworkError|InvalidResponseError} Si falla autenticación, transporte, contrato o servidor.
    */
-  async function request(path, { method = 'GET', body, expectJson = true } = {}) {
+  async function request(operationName, query, variables) {
     const token = await getIdToken();
     if (typeof token !== 'string' || !token.trim()) throw new UnauthorizedError();
-    const headers = { Accept: 'application/json', Authorization: `Bearer ${token}` };
-    const requestOptions = { method, headers };
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      requestOptions.body = JSON.stringify(body);
-    }
+    const headers = {
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+    const requestOptions = {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ operationName, query, variables }),
+    };
 
     let response;
     try {
-      response = await fetchImpl(`${normalizedBaseUrl}${path}`, requestOptions);
+      response = await fetchImpl(`${normalizedBaseUrl}/graphql`, requestOptions);
     } catch (error) {
       throw new NetworkError(error instanceof Error ? error : new Error('Fallo de red.'));
     }
 
-    if (response.status === 204 && !response.ok) {
-      throw new InvalidResponseError();
-    }
-    if (response.status === 204) return undefined;
-
     const payload = await readJson(response);
     if (!response.ok) throw createHttpError(response.status, payload);
-    if (!expectJson) return undefined;
-    return payload;
+    if (!isRecord(payload)) throw new InvalidResponseError();
+    if (payload.errors !== undefined) {
+      if (!Array.isArray(payload.errors) || payload.errors.length === 0) throw new InvalidResponseError();
+      throw createGraphqlError(payload.errors[0]);
+    }
+    if (!isRecord(payload.data)) throw new InvalidResponseError();
+    return payload.data;
   }
 
   /**
@@ -235,9 +273,14 @@ export function createTaskAdapter({ apiBaseUrl, getIdToken, fetchImpl = globalTh
     if (cursor !== undefined && cursor !== null && typeof cursor !== 'string') {
       throw new TypeError('El cursor debe ser una cadena opaca o null.');
     }
-    const query = new URLSearchParams({ limit: String(limit) });
-    if (cursor !== undefined && cursor !== null) query.set('cursor', cursor);
-    return parseTaskPage(await request(`/tasks?${query.toString()}`));
+    const data = await request(
+      'ListTasks',
+      `query ListTasks($limit: Int!, $cursor: String) {
+        tasks(limit: $limit, cursor: $cursor) { items { ${taskSelection} } nextCursor }
+      }`,
+      { limit, cursor: cursor ?? null },
+    );
+    return parseTaskPage(data.tasks);
   }
 
   /**
@@ -252,14 +295,21 @@ export function createTaskAdapter({ apiBaseUrl, getIdToken, fetchImpl = globalTh
     }
     const title = input.title.trim();
     if (!title || title.length > 120) throw new RangeError('El título debe tener entre 1 y 120 caracteres.');
-    const body = { title };
+    const inputData = { title };
     if (input.description !== undefined) {
       if (typeof input.description !== 'string' || input.description.length > 1000) {
         throw new RangeError('La descripción no puede superar 1000 caracteres.');
       }
-      body.description = input.description.trim();
+      inputData.description = input.description.trim();
     }
-    return parseTask(await request('/tasks', { method: 'POST', body }));
+    const data = await request(
+      'CreateTask',
+      `mutation CreateTask($input: CreateTaskInput!) {
+        createTask(input: $input) { ${taskSelection} }
+      }`,
+      { input: inputData },
+    );
+    return parseTask(data.createTask);
   }
 
   /**
@@ -274,18 +324,30 @@ export function createTaskAdapter({ apiBaseUrl, getIdToken, fetchImpl = globalTh
     if (!isRecord(changes) || typeof changes.completed !== 'boolean' || Object.keys(changes).length !== 1) {
       throw new TypeError('La actualización requiere únicamente completed como valor booleano.');
     }
-    return parseTask(await request(`/tasks/${encodeURIComponent(id)}`, { method: 'PATCH', body: changes }));
+    const data = await request(
+      'UpdateTask',
+      `mutation UpdateTask($id: ID!, $completed: Boolean!) {
+        updateTask(id: $id, completed: $completed) { ${taskSelection} }
+      }`,
+      { id, completed: changes.completed },
+    );
+    return parseTask(data.updateTask);
   }
 
   /**
-   * Elimina una tarea tras una respuesta 204 del servicio.
+   * Elimina una tarea tras la confirmación true de GraphQL.
    * @param {string} id Identificador UUIDv7 generado por el servicio.
    * @returns {Promise<void>} No devuelve valor tras la eliminación confirmada.
    * @throws {TypeError|HttpError|NetworkError|InvalidResponseError} Si la eliminación falla.
    */
   async function deleteTask(id) {
     if (typeof id !== 'string' || !taskIdPattern.test(id)) throw new TypeError('El identificador de tarea no es válido.');
-    await request(`/tasks/${encodeURIComponent(id)}`, { method: 'DELETE', expectJson: false });
+    const data = await request(
+      'DeleteTask',
+      'mutation DeleteTask($id: ID!) { deleteTask(id: $id) }',
+      { id },
+    );
+    if (data.deleteTask !== true) throw new InvalidResponseError();
   }
 
   return { listTasks, createTask, updateTask, deleteTask };

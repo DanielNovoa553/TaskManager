@@ -4,15 +4,85 @@ info:
   version: 1.0.0
   description: |
     Contrato de la API del Task Manager. El gateway (Node/Express en Lambda)
-    valida el token JWT de Amazon Cognito y reenvía las peticiones al servicio
-    (Go en Lambda). Cada usuario autenticado solo puede ver y modificar sus
-    propias tareas.
+    valida el token JWT de Amazon Cognito y ofrece GraphQL al navegador,
+    traduciendo sus operaciones al servicio REST interno (Go en Lambda).
+    También conserva las rutas REST para compatibilidad. Cada usuario
+    autenticado solo puede ver y modificar sus propias tareas.
 tags:
   - name: Tareas
     description: Gestión de las tareas del usuario autenticado.
 security:
   - cognitoAuth: []
 paths:
+  /graphql:
+    post:
+      tags:
+        - Tareas
+      operationId: executeTaskGraphQL
+      summary: Ejecutar una consulta o mutación GraphQL de tareas
+      description: |
+        El navegador usa este endpoint autenticado. `query` admite las
+        operaciones `tasks`, `createTask`, `updateTask` y `deleteTask`; la
+        identidad del usuario se obtiene exclusivamente del ID token validado
+        por el gateway. Las operaciones de GraphQL se ejecutan sobre el
+        servicio REST interno y los errores de ejecución usan HTTP 200 con
+        `errors[].extensions.code`. El schema está definido por el gateway.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query
+              properties:
+                operationName:
+                  type: string
+                query:
+                  type: string
+                variables:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '200':
+          description: Resultado GraphQL; puede contener data, errors o ambos.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    nullable: true
+                    additionalProperties: true
+                  errors:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - message
+                        - extensions
+                      properties:
+                        message:
+                          type: string
+                        path:
+                          type: array
+                          items:
+                            oneOf:
+                              - type: string
+                              - type: integer
+                        extensions:
+                          type: object
+                          properties:
+                            code:
+                              type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          description: El cuerpo de la solicitud supera el tamaño permitido.
+  /tasks:
   /tasks:
     get:
       tags:

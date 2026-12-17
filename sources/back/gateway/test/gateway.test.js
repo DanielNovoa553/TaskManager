@@ -123,6 +123,148 @@ test('transmite validaciones, 404 y 204 del servicio; rutas desconocidas son 404
   assert.equal((await malformed.json()).code, 'VALIDATION_ERROR');
 });
 
+test('GraphQL delega lista y mutaciones al servicio usando la identidad verificada', async (t) => {
+  const task = {
+    id: '0190f5c2-8b3a-7c4d-9e21-4f6a7b8c9d0e',
+    title: 'Comprar café',
+    description: 'Integral',
+    completed: false,
+    createdAt: '2026-12-16T14:30:00Z',
+  };
+  const observed = [];
+  const base = await gateway(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    observed.push({
+      method: req.method,
+      url: req.url,
+      userId: req.headers['x-user-id'],
+      body: Buffer.concat(chunks).toString(),
+    });
+    if (req.method === 'DELETE') return res.writeHead(204).end();
+    const body = req.method === 'GET'
+      ? { items: [task], nextCursor: null }
+      : req.method === 'PATCH'
+        ? { ...task, ...JSON.parse(Buffer.concat(chunks).toString()) }
+        : task;
+    return res.writeHead(req.method === 'POST' ? 201 : 200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+  });
+  const headers = { authorization: 'Bearer valid', 'content-type': 'application/json' };
+  const send = async (operationName, query, variables) => fetch(`${base}/graphql`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ operationName, query, variables }),
+  });
+
+  const listed = await send(
+    'ListTasks',
+    'query ListTasks($limit: Int!, $cursor: String) { tasks(limit: $limit, cursor: $cursor) { items { id title description completed createdAt } nextCursor } }',
+    { limit: 2, cursor: 'opaque +/token' },
+  );
+  assert.equal(listed.status, 200);
+  assert.deepEqual((await listed.json()).data.tasks.items, [task]);
+  assert.equal(observed[0].method, 'GET');
+  assert.equal(new URL(`http://localhost${observed[0].url}`).searchParams.get('cursor'), 'opaque +/token');
+  assert.equal(observed[0].userId, 'usuario-verificado');
+
+  const created = await send(
+    'CreateTask',
+    'mutation CreateTask($input: CreateTaskInput!) { createTask(input: $input) { id title description completed createdAt } }',
+    { input: { title: 'Comprar café', description: 'Integral' } },
+  );
+  assert.deepEqual((await created.json()).data.createTask, task);
+  assert.deepEqual(JSON.parse(observed[1].body), { title: 'Comprar café', description: 'Integral' });
+
+  const updated = await send(
+    'UpdateTask',
+    'mutation UpdateTask($id: ID!, $completed: Boolean!) { updateTask(id: $id, completed: $completed) { id title description completed createdAt } }',
+    { id: task.id, completed: true },
+  );
+  assert.equal((await updated.json()).data.updateTask.completed, true);
+  assert.equal(observed[2].method, 'PATCH');
+  assert.deepEqual(JSON.parse(observed[2].body), { completed: true });
+
+  const deleted = await send(
+    'DeleteTask',
+    'mutation DeleteTask($id: ID!) { deleteTask(id: $id) }',
+    { id: task.id },
+  );
+  assert.deepEqual((await deleted.json()).data, { deleteTask: true });
+  assert.equal(observed[3].method, 'DELETE');
+});
+
+test('GraphQL exige Cognito y no permite elegir la identidad del usuario', async (t) => {
+  let serviceCalls = 0;
+  const base = await gateway(t, () => {
+    serviceCalls += 1;
+    assert.fail('La consulta inválida no debe llamar al servicio');
+  });
+  const query = 'query { tasks(userId: "otro-usuario") { items { id } nextCursor } }';
+  const body = JSON.stringify({ query });
+  const unauthorized = await fetch(`${base}/graphql`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body,
+  });
+  assert.equal(unauthorized.status, 401);
+
+  const invalid = await fetch(`${base}/graphql`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer valid', 'content-type': 'application/json' },
+    body,
+  });
+  assert.equal(invalid.status, 200);
+  assert.equal((await invalid.json()).errors[0].extensions.code, 'GRAPHQL_VALIDATION_ERROR');
+  assert.equal(serviceCalls, 0);
+});
+
+test('GraphQL rechaza JSON malformado y consultas que exceden el límite de campos', async (t) => {
+  let serviceCalls = 0;
+  const base = await gateway(t, () => {
+    serviceCalls += 1;
+    assert.fail('La entrada inválida no debe llamar al servicio');
+  });
+  const headers = { authorization: 'Bearer valid', 'content-type': 'application/json' };
+  const malformed = await fetch(`${base}/graphql`, {
+    method: 'POST',
+    headers,
+    body: '{',
+  });
+  assert.equal(malformed.status, 400);
+  assert.equal((await malformed.json()).code, 'VALIDATION_ERROR');
+
+  const fields = Array.from({ length: 31 }, (_, index) => `field${index}: __typename`).join(' ');
+  const limited = await fetch(`${base}/graphql`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ query: `query TooManyFields { ${fields} }` }),
+  });
+  assert.equal(limited.status, 200);
+  assert.equal((await limited.json()).errors[0].extensions.code, 'GRAPHQL_VALIDATION_ERROR');
+  assert.equal(serviceCalls, 0);
+});
+
+test('GraphQL conserva errores públicos del servicio sin exponer errores internos', async (t) => {
+  const base = await gateway(t, (req, res) => {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ code: 'NOT_FOUND', message: 'La tarea solicitada no existe.' }));
+  });
+  const response = await fetch(`${base}/graphql`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer valid', 'content-type': 'application/json' },
+    body: JSON.stringify({
+      operationName: 'UpdateTask',
+      query: 'mutation UpdateTask($id: ID!, $completed: Boolean!) { updateTask(id: $id, completed: $completed) { id } }',
+      variables: { id: '0190f5c2-8b3a-7c4d-9e21-4f6a7b8c9d0e', completed: true },
+    }),
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(result.errors[0].extensions.code, 'NOT_FOUND');
+  assert.equal(result.errors[0].message, 'La tarea solicitada no existe.');
+});
+
 test('convierte timeout, fallo de red y respuesta inesperada en 500', async (t) => {
   const headers = { authorization: 'Bearer valid' };
   const slow = await gateway(t, () => {}, undefined, 30);

@@ -30,7 +30,7 @@ Estado actual del repositorio:
 
 - `sources/front`: frontend React con Vite, Tailwind CSS y Font Awesome; login obligatorio con Google vía Cognito, header con nombre/correo, CRUD de tareas, tachado de completadas, scroll infinito con paginación por cursor, pruebas Vitest y E2E Playwright.
 - `sources/back/template.yaml`: plantilla AWS SAM con Amazon Cognito (Google), API Gateway HTTP API, gateway Node y servicio Go en Lambda (Lambda Web Adapter), DynamoDB, S3 privado y CloudFront.
-- `sources/back/gateway`: gateway Express con autenticación Cognito, CORS y cliente del servicio Go con firma SigV4.
+- `sources/back/gateway`: gateway Express con autenticación Cognito, CORS, API GraphQL para el frontend y cliente REST privado del servicio Go con firma SigV4.
 - `sources/back/service`: servicio Go del CRUD de tareas, con paginación por cursor, repositorio DynamoDB, repositorio en memoria para pruebas, `Dockerfile` (Lambda Web Adapter) y `.env.example`.
 - `scripts-db`: definición de la tabla DynamoDB, script para crearla con PITR y seed de 60 tareas de ejemplo para un `userId` configurable.
 - `oas/openapi.yaml`, `ia/` y `video/README.md`: contrato, evidencia de IA y guía del video del examen.
@@ -273,7 +273,18 @@ Vitest, MSW y Playwright usan Cognito y API simulados; no requieren una cuenta r
 
 ## Gateway Node (`sources/back/gateway`)
 
-Requiere Node.js 24 y npm. El gateway acepta **ID tokens** de Cognito, no access tokens. Verifica firma, emisor, audiencia, tipo y expiración; usa el `sub` verificado como `X-User-Id` y nunca reenvía el token ni la identidad enviada por el cliente. El servicio Go valida los datos de las tareas y devuelve los errores del contrato.
+Requiere Node.js 24 y npm. El gateway acepta **ID tokens** de Cognito, no access tokens. Verifica firma, emisor, audiencia, tipo y expiración; usa el `sub` verificado como `X-User-Id` y nunca reenvía el token ni la identidad enviada por el cliente. El front consume `POST /graphql`; los resolvers traducen sus queries y mutaciones al contrato REST privado del servicio Go. También se conserva REST en el gateway para compatibilidad.
+
+Las operaciones GraphQL son `tasks(limit, cursor)`, `createTask(input)`, `updateTask(id, completed)` y `deleteTask(id)`. Las llamadas al servicio mantienen la identidad Cognito verificada, y el schema limita cada solicitud a 30 campos y 1000 tokens GraphQL.
+
+Ejemplo de consulta autenticada:
+
+```powershell
+curl.exe -X POST "$($outputs.ApiBaseUrl)/graphql" `
+  -H "Authorization: Bearer <ID-token-de-Cognito>" `
+  -H "Content-Type: application/json" `
+  --data-raw '{"query":"query ListTasks($limit: Int!) { tasks(limit: $limit) { items { id title completed createdAt } nextCursor } }","variables":{"limit":20}}'
+```
 
 | Variable | Obligatoria | Uso |
 |---|---|---|
@@ -298,7 +309,7 @@ npm ci
 npm test
 ```
 
-Las pruebas usan servidores y tokens RSA de prueba; no necesitan Cognito, credenciales de AWS ni DynamoDB. Cubren autenticación, CORS, aislamiento de identidad, reenvío, errores, timeout y firma SigV4. Las reglas de validación de tareas se prueban en el servicio Go como se indica más abajo.
+Las pruebas usan servidores y tokens RSA de prueba; no necesitan Cognito, credenciales de AWS ni DynamoDB. Cubren autenticación, CORS, aislamiento de identidad, operaciones GraphQL, reenvío REST, errores, timeout y firma SigV4. Las reglas de validación de tareas se prueban en el servicio Go como se indica más abajo.
 
 ### Ejecutar en local
 
@@ -474,12 +485,12 @@ El seed inserta 60 tareas en lotes de 25 (`batch-write-item`), con `id` UUIDv7 o
 
 | Suite / validación | Comando | Resultado |
 |---|---|---|
-| Frontend: pruebas unitarias y de componentes | `cd sources/front && npm test` | 7 archivos, 25/25 pruebas aprobadas |
+| Frontend: pruebas unitarias y de componentes | `cd sources/front && npm test` | 7 archivos, 26/26 pruebas aprobadas |
 | Frontend: pruebas E2E | `npm run test:e2e` | 5/5 Playwright (login, paginación de 45 tareas, error/reintento, CRUD, 320 px y movimiento reducido) |
 | Frontend: build de producción | `npm run build` | Correcto; Tailwind genera `.sr-only` en el CSS |
-| Gateway Node | `cd sources/back/gateway && npm test` | 10/10 (`node --test`) |
+| Gateway Node | `cd sources/back/gateway && npm test` | 14/14 (`node --test`), incluye queries, mutaciones, errores y aislamiento GraphQL |
 | Servicio Go | `docker run --rm -v ".../sources/back/service:/src" -w /src golang:1.24-bookworm go test ./...` | Todos los paquetes `ok` (`config`, `httpapi`, `repository`, `task`) |
-| Contrato OAS | `openapi-spec-validator` | Válido, OpenAPI 3.0.3 |
+| Contrato OAS | `openapi-spec-validator` | Válido, OpenAPI 3.0.3; documenta REST y `POST /graphql` |
 | Scripts de base de datos | `bash -n scripts-db/create-table.sh`, `py -m py_compile scripts-db/seed_tasks.py`, `py scripts-db/seed_tasks.py --help` | Sintaxis y ayuda OK |
 | Despliegue AWS | `aws cloudformation describe-stacks --stack-name taskmanager` | Stack `UPDATE_COMPLETE`; frontend `200`; API sin token `401` |
 
@@ -508,10 +519,10 @@ El seed inserta 60 tareas en lotes de 25 (`batch-write-item`), con `id` UUIDv7 o
 | Servicios backend desplegados en AWS | 4 | Cumplido | Stack `taskmanager` (`UPDATE_COMPLETE`) con API Gateway HTTP API, Lambda Node y Lambda Go con Function URL `AWS_IAM` y SigV4. |
 | Frontend desplegado en AWS | 4 | Cumplido | Bucket S3 privado con OAC y distribución CloudFront: https://d2o3pvplvd6xpr.cloudfront.net/ (`200`). |
 | Base de datos DynamoDB con scripts de estructura y datos | 4 | Cumplido | Tabla `TasksTable` en la plantilla; `scripts-db/create-table.sh`, `table-definition.json` y `seed_tasks.py` (60 tareas, UUIDv7, reintentos). |
-| Deseable: GraphQL y pruebas unitarias | 2 | Parcial | Pruebas unitarias completas (frontend 25, gateway 10, Go por paquetes); GraphQL no implementado. |
+| Deseable: GraphQL y pruebas unitarias | 2 | Cumplido en código | Gateway GraphQL autenticado, Adapter de React, errores tipados, límites de consulta y pruebas unitarias/integración en frontend y gateway. |
 | Al menos 2 patrones de diseño en front y 2 en back, marcados en el código | 4 | Cumplido | 2 en frontend (Provider, Adapter) y 4 en backend (Chain of Responsibility, Facade, Repository, Dependency Injection), marcados con `PATTERN:`. |
 | Uso de las herramientas indicadas en pre-requisitos | 2 | Cumplido | Git/GitHub, Node/npm, Docker, Python, AWS CLI, SAM CLI, Go en Docker, Vitest, Playwright y validador OAS; detalle en `ia/mcp-herramientas.md`. |
-| Completitud de requisitos funcionales y no funcionales | 4 | Cumplido salvo deseables | Todos los requisitos funcionales y no funcionales obligatorios están implementados; GraphQL (deseable) no está y el archivo de video está pendiente de grabación. |
+| Completitud de requisitos funcionales y no funcionales | 4 | Cumplido salvo video | Los requisitos obligatorios y el deseable GraphQL están implementados en código; falta aportar la grabación. |
 | Inicio y fin del examen en los tiempos solicitados | 2 | No verificable desde el repositorio | Los commits registran trabajo del 16 al 17 de diciembre de 2026; el cumplimiento del horario depende de la ejecución del examen. |
 | Instructivo en `readme.md` para bajar, correr scripts y ejecutar el proyecto | 2 | Cumplido | Este `README.md` documenta despliegue SAM, frontend, gateway, servicio Go, scripts de base de datos, ejecución local y pruebas. |
 | Creatividad visual: efectos, animaciones, transiciones, proporciones | 2 | Cumplido | Transiciones y animaciones CSS, spinner, diálogo animado, estados de carga/vacío/error, diseño adaptable desde 320 px y respeto a `prefers-reduced-motion`; E2E de responsive. |
@@ -522,5 +533,5 @@ El seed inserta 60 tareas en lotes de 25 (`batch-write-item`), con `id` UUIDv7 o
 ## Notas de transparencia y pendientes
 
 - **Video:** el archivo de grabación no puede ser generado desde el repositorio; debe grabarse siguiendo [`video/README.md`](./video/README.md) y colocarse en `video/`.
-- **GraphQL:** es un requisito deseable (peso 2) y no se implementó; las pruebas unitarias, también deseables, sí están completas.
+- **GraphQL:** ya está implementado en el gateway y el frontend; el stack AWS publicado debe actualizarse para exponer la nueva ruta en el entorno desplegado.
 - **MCP:** no se utilizó un servidor MCP externo durante el examen; se documentaron las herramientas reales y una configuración MCP de ejemplo en `ia/`.

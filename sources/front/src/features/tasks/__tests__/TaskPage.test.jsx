@@ -112,11 +112,14 @@ describe('TaskPage', () => {
     expect(await screen.findByText('Tarea 4')).toBeInTheDocument();
   });
 
-  it('consume mediante MSW la misma forma JSON del contrato', async () => {
+  it('consume mediante MSW la envoltura GraphQL del gateway', async () => {
     const apiBaseUrl = 'https://gateway.example.test';
-    server.use(http.get(`${apiBaseUrl}/tasks`, ({ request }) => {
+    server.use(http.post(`${apiBaseUrl}/graphql`, async ({ request }) => {
       expect(request.headers.get('authorization')).toBe('Bearer id-token-test');
-      return HttpResponse.json(createTaskPage([5]));
+      const body = await request.json();
+      expect(body.operationName).toBe('ListTasks');
+      expect(body.variables).toEqual({ limit: 20, cursor: null });
+      return HttpResponse.json({ data: { tasks: createTaskPage([5]) } });
     }));
     const adapter = createTaskAdapter({
       apiBaseUrl,

@@ -46,7 +46,7 @@ instalar dependencias para descargar el navegador de prueba.
 Resultados esperados:
 
 - Las pruebas unitarias y de componentes verifican Provider de sesión,
-  Adapter HTTP, estados de carga/vacío/error, validaciones y transiciones.
+  Adapter GraphQL, estados de carga/vacío/error, validaciones y transiciones.
 - Las pruebas de navegador cubren inicio de sesión simulado para pruebas,
   gestión de tareas y tamaños móviles sin habilitar un modo de autenticación
   simulado en el build de producción.

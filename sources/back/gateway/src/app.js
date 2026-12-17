@@ -5,6 +5,7 @@ const { logger } = require('./middlewares/logger');
 const { cors } = require('./middlewares/cors');
 const { authenticate } = require('./middlewares/authenticate');
 const { errorHandler } = require('./middlewares/errorHandler');
+const { graphqlRoutes } = require('./routes/graphql');
 const { taskRoutes } = require('./routes/tasks');
 const { sendError } = require('./errors');
 
@@ -27,6 +28,7 @@ function createApp({ allowedOrigin, verifier, taskServiceClient }) {
     if (req.method === 'HEAD') return sendError(res, 404, 'NOT_FOUND', 'La ruta solicitada no existe.');
     return next();
   });
+  app.use(graphqlRoutes(taskServiceClient));
   app.use(taskRoutes(taskServiceClient));
   app.use((req, res) => sendError(res, 404, 'NOT_FOUND', 'La ruta solicitada no existe.'));
   app.use(errorHandler);

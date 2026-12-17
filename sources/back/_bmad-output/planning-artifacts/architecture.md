@@ -48,7 +48,7 @@ flowchart LR
 
 - Todos los errores tienen el mismo formato: `{ "code": "...", "message": "..." }` (`VALIDATION_ERROR`, `UNAUTHORIZED`, `NOT_FOUND`, `INTERNAL_ERROR`).
 - Seguridad del contrato: bearer JWT (`cognitoAuth`). **Esta arquitectura concreta que se valida el ID token de Cognito**, no el access token.
-- Observación: la descripción de `cognitoAuth` en el OAS dice "Token de acceso JWT". Conviene alinearla a "ID token" en una tarea posterior; en esta fase no se modificó el contrato.
+- El esquema `cognitoAuth` del OAS describe el ID token que valida el gateway.
 
 ### 2.2 Fuera de alcance / supuestos
 
@@ -512,7 +512,7 @@ sources/back/
 ## 12. Riesgos, supuestos a confirmar y siguientes pasos
 
 1. **Cognito fuera del stack (confirmar):** se asume User Pool/App Client existentes y pasados como parámetros. Si el stack SAM debe crear también Cognito y el proveedor Google, se necesitaría un diseño adicional para el secreto OAuth (nunca en código; parameter store/secrets manager o configuración manual) y para el front.
-2. **ID token vs access token:** el OAS habla de "Token de acceso JWT" en la descripción del esquema; la implementación validará ID token. Alinear la redacción del contrato en una tarea posterior.
+2. **ID token vs access token:** el OAS y el gateway requieren ID tokens de Cognito; los access tokens se rechazan.
 3. **Contrato de error de plataforma:** API Gateway puede devolver errores propios (`429`, `413`, etc.) fuera del formato OAS; si el front requiere uniformidad total, se puede configurar gateway responses o WAF/throttling más adelante.
 4. **Stage y CORS:** se asume un único origen de front (`AllowedOrigin`) y etapa `Prod`; múltiples orígenes (por ejemplo varios entornos) requerirían lista configurable.
 5. **Próximos pasos (fase de implementación):**

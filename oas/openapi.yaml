@@ -1,0 +1,396 @@
+openapi: 3.0.3
+info:
+  title: Task Manager API
+  version: 1.0.0
+  description: |
+    Contrato de la API del Task Manager. El gateway (Node/Express en Lambda)
+    valida el token JWT de Amazon Cognito y reenvía las peticiones al servicio
+    (Go en Lambda). Cada usuario autenticado solo puede ver y modificar sus
+    propias tareas.
+tags:
+  - name: Tareas
+    description: Gestión de las tareas del usuario autenticado.
+security:
+  - cognitoAuth: []
+paths:
+  /tasks:
+    get:
+      tags:
+        - Tareas
+      operationId: listTasks
+      summary: Listar tareas del usuario autenticado
+      description: |
+        Devuelve las tareas del usuario autenticado ordenadas de la más reciente
+        a la más antigua (id UUIDv7 descendente, que refleja createdAt). Para el
+        scroll infinito se usa paginación por cursor: mientras `nextCursor` no
+        sea null, el cliente lo envía como `cursor` para pedir la siguiente
+        página. Un `limit` o `cursor` inválido responde 400.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Cantidad máxima de tareas a devolver en la página.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          example: 20
+        - name: cursor
+          in: query
+          required: false
+          description: |
+            Token opaco devuelto en `nextCursor` por la página anterior. El
+            cliente no debe modificarlo ni interpretarlo.
+          schema:
+            type: string
+          example: "eyJpZCI6IjAxOTBmNWMxLTFhMmItN2MzZC04ZTRmLTVhNmI3YzhkOWUwZiJ9"
+      responses:
+        '200':
+          description: Página de tareas ordenada de la más reciente a la más antigua.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskList'
+              examples:
+                conMasPaginas:
+                  summary: Página con siguiente cursor
+                  value:
+                    items:
+                      - id: "0190f5c2-8b3a-7c4d-9e21-4f6a7b8c9d0e"
+                        title: "Comprar café"
+                        description: "Pasar por la tienda antes del mediodía"
+                        completed: false
+                        createdAt: "2026-12-16T14:30:00Z"
+                      - id: "0190f5c1-1a2b-7c3d-8e4f-5a6b7c8d9e0f"
+                        title: "Enviar informe semanal"
+                        description: ""
+                        completed: true
+                        createdAt: "2026-12-15T09:05:00Z"
+                    nextCursor: "eyJpZCI6IjAxOTBmNWMxLTFhMmItN2MzZC04ZTRmLTVhNmI3YzhkOWUwZiJ9"
+                ultimaPagina:
+                  summary: Última página sin más resultados
+                  value:
+                    items:
+                      - id: "0190f5c0-0f1e-7a2b-9c3d-4e5f6a7b8c9d"
+                        title: "Pagar la luz"
+                        description: "Vence el viernes"
+                        completed: false
+                        createdAt: "2026-12-14T18:45:00Z"
+                    nextCursor: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags:
+        - Tareas
+      operationId: createTask
+      summary: Crear una tarea
+      description: |
+        Crea una tarea nueva para el usuario autenticado. El sistema genera `id`
+        (UUIDv7) y `createdAt`; la tarea se crea con `completed` en false.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskInput'
+            examples:
+              conDescripcion:
+                summary: Tarea con título y descripción
+                value:
+                  title: "Comprar café"
+                  description: "Pasar por la tienda antes del mediodía"
+              soloTitulo:
+                summary: Tarea solo con título
+                value:
+                  title: "Pagar la luz"
+      responses:
+        '201':
+          description: Tarea creada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+              examples:
+                tareaCreada:
+                  summary: Tarea recién creada
+                  value:
+                    id: "0190f5c3-2c4d-7e5f-a6b7-8c9d0e1f2a3b"
+                    title: "Comprar café"
+                    description: "Pasar por la tienda antes del mediodía"
+                    completed: false
+                    createdAt: "2026-12-16T15:10:00Z"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /tasks/{id}:
+    patch:
+      tags:
+        - Tareas
+      operationId: updateTask
+      summary: Actualizar una tarea
+      description: |
+        Actualiza parcialmente una tarea del usuario autenticado, por ejemplo
+        para marcarla como completada enviando `completed: true`. Si la tarea no
+        existe o pertenece a otro usuario se responde 404.
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskUpdate'
+            examples:
+              marcarCompletada:
+                summary: Marcar la tarea como completada
+                value:
+                  completed: true
+              editarTitulo:
+                summary: Cambiar solo el título
+                value:
+                  title: "Comprar café molido"
+      responses:
+        '200':
+          description: Tarea actualizada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+              examples:
+                tareaCompletada:
+                  summary: Tarea marcada como completada
+                  value:
+                    id: "0190f5c2-8b3a-7c4d-9e21-4f6a7b8c9d0e"
+                    title: "Comprar café"
+                    description: "Pasar por la tienda antes del mediodía"
+                    completed: true
+                    createdAt: "2026-12-16T14:30:00Z"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags:
+        - Tareas
+      operationId: deleteTask
+      summary: Eliminar una tarea
+      description: |
+        Elimina definitivamente una tarea del usuario autenticado. Si la tarea
+        no existe o pertenece a otro usuario se responde 404.
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '204':
+          description: Tarea eliminada. La respuesta no tiene cuerpo.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+components:
+  securitySchemes:
+    cognitoAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        ID token JWT emitido por Amazon Cognito. Se envía en el header
+        `Authorization: Bearer <token>`. El gateway valida el token y obtiene el
+        identificador del usuario para aislar sus tareas.
+  parameters:
+    TaskId:
+      name: id
+      in: path
+      required: true
+      description: Identificador de la tarea (UUIDv7 generado por el sistema).
+      schema:
+        type: string
+        format: uuid
+        pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      example: "0190f5c2-8b3a-7c4d-9e21-4f6a7b8c9d0e"
+  schemas:
+    Task:
+      type: object
+      description: Tarea perteneciente al usuario autenticado.
+      required:
+        - id
+        - title
+        - description
+        - completed
+        - createdAt
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+          readOnly: true
+          description: Identificador único generado por el sistema (UUIDv7).
+          example: "0190f5c2-8b3a-7c4d-9e21-4f6a7b8c9d0e"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Título de la tarea.
+          example: "Comprar café"
+        description:
+          type: string
+          maxLength: 1000
+          description: Descripción de la tarea. Cadena vacía si no se proporcionó.
+          example: "Pasar por la tienda antes del mediodía"
+        completed:
+          type: boolean
+          description: Indica si la tarea está completada (en el front se muestra tachada).
+          example: false
+        createdAt:
+          type: string
+          format: date-time
+          readOnly: true
+          description: |
+            Fecha y hora de creación en ISO 8601 UTC. El front la muestra como
+            fecha dd-mmm-yy y hora hh:mm.
+          example: "2026-12-16T14:30:00Z"
+    TaskInput:
+      type: object
+      description: Datos necesarios para crear una tarea.
+      required:
+        - title
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Título de la tarea.
+          example: "Comprar café"
+        description:
+          type: string
+          maxLength: 1000
+          description: Descripción opcional de la tarea.
+          example: "Pasar por la tienda antes del mediodía"
+    TaskUpdate:
+      type: object
+      description: Cambios parciales de una tarea. Debe enviarse al menos un campo.
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Nuevo título de la tarea.
+          example: "Comprar café molido"
+        description:
+          type: string
+          maxLength: 1000
+          description: Nueva descripción de la tarea. Cadena vacía para borrarla.
+          example: "Pasar por la tienda antes del mediodía"
+        completed:
+          type: boolean
+          description: true para marcar la tarea como completada; false para desmarcarla.
+          example: true
+    TaskList:
+      type: object
+      description: Página de tareas con el cursor para continuar la paginación.
+      required:
+        - items
+        - nextCursor
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          description: Tareas de esta página, de la más reciente a la más antigua.
+          items:
+            $ref: '#/components/schemas/Task'
+        nextCursor:
+          type: string
+          nullable: true
+          description: |
+            Token opaco para pedir la siguiente página. Es null cuando ya no hay
+            más tareas.
+          example: "eyJpZCI6IjAxOTBmNWMxLTFhMmItN2MzZC04ZTRmLTVhNmI3YzhkOWUwZiJ9"
+    Error:
+      type: object
+      description: Formato común de todas las respuestas de error (400, 401, 404 y 500).
+      required:
+        - code
+        - message
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+          description: Código legible por máquina del error.
+          example: VALIDATION_ERROR
+        message:
+          type: string
+          description: Mensaje descriptivo en español para el cliente.
+          example: "El campo title es obligatorio."
+  responses:
+    BadRequest:
+      description: Solicitud inválida (parámetros de consulta o campos del cuerpo con errores de validación).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            parametroInvalido:
+              summary: Parámetro de consulta o ruta inválido
+              value:
+                code: VALIDATION_ERROR
+                message: "El parámetro limit debe ser un entero entre 1 y 100."
+            campoInvalido:
+              summary: Campo del cuerpo inválido
+              value:
+                code: VALIDATION_ERROR
+                message: "El campo title es obligatorio."
+    Unauthorized:
+      description: Token de Cognito ausente, inválido o expirado.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            noAutorizado:
+              summary: Token inválido o ausente
+              value:
+                code: UNAUTHORIZED
+                message: "El token de Cognito es obligatorio y debe ser válido."
+    NotFound:
+      description: La tarea no existe o pertenece a otro usuario.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            noEncontrado:
+              summary: Tarea no encontrada
+              value:
+                code: NOT_FOUND
+                message: "La tarea solicitada no existe."
+    InternalServerError:
+      description: Error interno inesperado del servicio.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            errorInterno:
+              summary: Error interno
+              value:
+                code: INTERNAL_ERROR
+                message: "Ocurrió un error interno inesperado."

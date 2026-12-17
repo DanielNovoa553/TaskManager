@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+*.pem
+samconfig.toml
+node_modules/
+dist/
+build/
+.aws-sam/
+bin/
+.DS_Store
+*.log

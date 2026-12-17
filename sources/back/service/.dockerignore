@@ -1,0 +1,3 @@
+# Evita copiar configuración local con posibles credenciales a la imagen.
+.env
+.env.*
